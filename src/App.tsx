@@ -194,7 +194,7 @@ export default function App() {
       const res = await fetch('/api/sync/pncp', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({})
+        body: JSON.stringify({ resume: true })
       });
       const data = await res.json();
       if (!res.ok) {

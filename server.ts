@@ -12,6 +12,7 @@ import { GoogleGenAI } from '@google/genai';
 import { createHash, randomUUID } from 'node:crypto';
 import { calculateViability } from './src/financial';
 import { createSessionToken, hashPassword, verifyPassword } from './src/auth';
+import { buildPncpSourceUrl, extractPncpId, fetchPncpPage as fetchPncpPageFromAdapter } from './src/pncp';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const db = new Database('licita.db');
@@ -481,37 +482,6 @@ app.get('/api/auth/me', requireAuth, (req, res) => {
   res.json({ user: { ...user, role: context.role }, organization });
 });
 
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
-async function fetchPncpPage(url: string, retries = 3): Promise<{ payload: any; status: number }> {
-  for (let attempt = 1; attempt <= retries; attempt++) {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 20_000);
-    try {
-      const response = await fetch(url, {
-        headers: { Accept: 'application/json', 'User-Agent': 'Licita-Intelligence/1.0' },
-        signal: controller.signal,
-      });
-      if (response.status === 429 || response.status >= 500) {
-        if (attempt === retries) throw new Error(`PNCP respondeu HTTP ${response.status}.`);
-        await sleep(500 * 2 ** (attempt - 1));
-        continue;
-      }
-      if (!response.ok) {
-        throw new Error(`PNCP respondeu HTTP ${response.status}: ${response.statusText}`);
-      }
-      const payload = await response.json();
-      return { payload, status: response.status };
-    } catch (error: any) {
-      if (attempt === retries) throw new Error(error.name === 'AbortError' ? 'Tempo limite ao consultar o PNCP.' : error.message);
-      await sleep(500 * 2 ** (attempt - 1));
-    } finally {
-      clearTimeout(timeout);
-    }
-  }
-  throw new Error('Falha inesperada ao consultar o PNCP.');
-}
-
 // API Endpoints
 
 // 1. Dashboard Stats
@@ -592,6 +562,26 @@ app.post('/api/sync/pncp', requireAuth, requireRole('owner', 'admin'), async (re
   let updated = 0;
   let ignored = 0;
   const errors: string[] = [];
+  let startPage = 1;
+  let currentPage = 1;
+
+  if (req.body?.resume === true) {
+    const resumable = db.prepare(`
+      SELECT checkpoint FROM sync_executions
+      WHERE source = 'pncp' AND window_start = ? AND window_end = ?
+        AND status IN ('em execução', 'falhou')
+        AND id != ?
+      ORDER BY started_at DESC LIMIT 1
+    `).get(windowStart, windowEnd, executionId) as { checkpoint: string | null } | undefined;
+    if (resumable?.checkpoint) {
+      try {
+        const checkpoint = JSON.parse(resumable.checkpoint);
+        startPage = Math.max(1, Number(checkpoint.nextPage || checkpoint.page || 1));
+      } catch {
+        startPage = 1;
+      }
+    }
+  }
 
   try {
     const upsert = db.prepare(`
@@ -619,7 +609,8 @@ app.post('/api/sync/pncp', requireAuth, requireRole('owner', 'admin'), async (re
         collected_at = excluded.collected_at
     `);
 
-    for (let page = 1; page <= 1000; page++) {
+    for (let page = startPage; page <= 1000; page++) {
+      currentPage = page;
       const url = new URL(`${baseUrl}/v1/contratacoes/publicacao`);
       url.searchParams.set('dataInicial', windowStart);
       url.searchParams.set('dataFinal', windowEnd);
@@ -629,26 +620,22 @@ app.post('/api/sync/pncp', requireAuth, requireRole('owner', 'admin'), async (re
         url.searchParams.set('codigoModalidadeContratacao', String(req.body.codigoModalidadeContratacao));
       }
 
-      const { payload } = await fetchPncpPage(url.toString());
+      const pageResult = await fetchPncpPageFromAdapter(url.toString());
       pages++;
-      const records = Array.isArray(payload?.data) ? payload.data : Array.isArray(payload) ? payload : [];
+      const records = pageResult.records;
       if (records.length === 0) break;
       received += records.length;
 
       const transaction = db.transaction((items: any[]) => {
         for (const item of items) {
-          const pncpId = item.numeroControlePNCP || item.numeroControlePncp || item.numeroControle || item.id;
+          const pncpId = extractPncpId(item);
           if (!pncpId) {
             ignored++;
             continue;
           }
           const existing = db.prepare('SELECT id FROM procurements WHERE pncp_id = ?').get(String(pncpId));
           const cnpj = String(item.orgaoEntidade?.cnpj || item.cnpjOrgao || item.cnpj || '').replace(/\D/g, '');
-          const sequential = item.numeroSequencialPNCP || item.numeroSequencial || item.sequencialCompra;
-          const year = item.anoCompra || item.ano || String(windowEnd).slice(0, 4);
-          const sourceUrl = cnpj && year && sequential
-            ? `${baseUrl}/v1/orgaos/${cnpj}/compras/${year}/${sequential}`
-            : `${baseUrl}/v1/contratacoes/publicacao`;
+          const sourceUrl = buildPncpSourceUrl(baseUrl, item, windowEnd);
 
           upsert.run(
             String(pncpId),
@@ -674,7 +661,19 @@ app.post('/api/sync/pncp', requireAuth, requireRole('owner', 'admin'), async (re
       });
       transaction(records);
 
-      const totalPages = Number(payload?.totalPaginas || payload?.totalPages || 0);
+      db.prepare(`
+        UPDATE sync_executions
+        SET pages = ?, records_received = ?, records_inserted = ?, records_updated = ?,
+            records_ignored = ?, checkpoint = ?
+        WHERE id = ?
+      `).run(pages, received, inserted, updated, ignored, JSON.stringify({
+        windowStart,
+        windowEnd,
+        page,
+        nextPage: page + 1,
+      }), executionId);
+
+      const totalPages = pageResult.totalPages;
       if (totalPages > 0 && page >= totalPages) break;
       if (!totalPages && records.length < 50) break;
     }
@@ -686,7 +685,7 @@ app.post('/api/sync/pncp', requireAuth, requireRole('owner', 'admin'), async (re
       SET status = ?, finished_at = ?, duration_ms = ?, pages = ?, records_received = ?,
           records_inserted = ?, records_updated = ?, records_ignored = ?, errors = ?, checkpoint = ?
       WHERE id = ?
-    `).run(status, finishTime, Date.now() - Date.parse(startedAt), pages, received, inserted, updated, ignored, errors.length ? JSON.stringify(errors) : null, windowEnd, executionId);
+    `).run(status, finishTime, Date.now() - Date.parse(startedAt), pages, received, inserted, updated, ignored, errors.length ? JSON.stringify(errors) : null, JSON.stringify({ windowStart, windowEnd, completed: true }), executionId);
 
     res.json({
       status,
@@ -707,7 +706,12 @@ app.post('/api/sync/pncp', requireAuth, requireRole('owner', 'admin'), async (re
       SET status = 'falhou', finished_at = ?, duration_ms = ?, pages = ?, records_received = ?,
           records_inserted = ?, records_updated = ?, records_ignored = ?, errors = ?, checkpoint = ?
       WHERE id = ?
-    `).run(finishTime, Date.now() - Date.parse(startedAt), pages, received, inserted, updated, ignored, JSON.stringify(['Falha na sincronização com a fonte PNCP.']), windowEnd, executionId);
+    `).run(finishTime, Date.now() - Date.parse(startedAt), pages, received, inserted, updated, ignored, JSON.stringify(['Falha na sincronização com a fonte PNCP.']), JSON.stringify({
+      windowStart,
+      windowEnd,
+      nextPage: currentPage,
+      failed: true,
+    }), executionId);
     res.status(502).json({ status: 'falhou', error: 'Falha na sincronização com o PNCP.' });
   }
 });
