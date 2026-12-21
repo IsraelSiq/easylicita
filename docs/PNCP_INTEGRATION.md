@@ -1,13 +1,20 @@
 # Integração com o PNCP — Licita Intelligence
 
-## Comportamento atual: dados locais de demonstração
+## Comportamento atual
 
-Não há requisições à API do Portal Nacional de Contratações Públicas, adaptador, proxy ao vivo, cache de respostas oficiais ou rotina de sincronização.
+O backend possui um adaptador inicial da API de consulta do PNCP.
 
-- Se `procurements` estiver vazia na inicialização, `server.ts` carrega cinco contratações de exemplo, seis itens e seis observações de preço definidos no próprio código. O `raw_payload` é o JSON da amostra, não uma resposta do PNCP.
-- O painel, o radar e os detalhes consultam contratações no SQLite; a busca de preços consulta as observações locais. Essas amostras não comprovam a origem oficial dos registros nem a atualidade das oportunidades.
-- O botão **Sincronizar PNCP** só consulta de novo `GET /api/stats` e `GET /api/procurements` e exibe uma mensagem de sincronização. O campo `lastSync` é gerado ao responder `/api/stats`, e não mede uma sincronização externa.
+- `POST /api/sync/pncp` consulta contratações por publicação em janelas de datas.
+- Paginação, timeout, retry com backoff e falhas HTTP são tratados.
+- Identificadores oficiais, URL de origem e payload bruto são persistidos.
+- Cada execução é registrada em `sync_executions` com início, fim, páginas e contagens.
+- `GET /api/sync/status` retorna a execução mais recente e o histórico.
+- Nenhuma amostra é criada automaticamente em produção.
 
-## Futuro
+Dados fictícios existem apenas quando `DEMO_MODE=true`. Nesse modo, a interface identifica explicitamente que os registros são demonstrativos.
 
-Consultar a [documentação oficial da API de consulta do PNCP](https://pncp.gov.br/api/consulta/swagger-ui/index.html) para definir o adaptador, a ingestão de contratações e itens, a atualização local e a rastreabilidade até a fonte. Esses fluxos não existem hoje.
+## Contrato configurável
+
+A base padrão é `https://pncp.gov.br/api/consulta`. A operação inicial usa o endpoint de contratações por publicação com parâmetros `dataInicial`, `dataFinal`, `pagina`, `tamanhoPagina` e, opcionalmente, `codigoModalidadeContratacao`.
+
+`PNCP_BASE_URL` permite configurar outra base compatível, mas não altera o contrato sem validação. Os campos da resposta são convertidos de forma tolerante a partir dos nomes documentados do PNCP.

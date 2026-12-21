@@ -63,7 +63,10 @@ interface DashboardStats {
   byUf: { uf: string; count: number; volume: number }[];
   byCategory: { category: string; count: number }[];
   topAgencies: { agency_name: string; count: number; volume: number }[];
-  lastSync: string;
+  lastSync: string | null;
+  syncStatus: string;
+  dataMode: 'official' | 'demo';
+  demoMode: boolean;
 }
 
 export default function App() {
@@ -105,6 +108,7 @@ export default function App() {
 
   // Toast notification
   const [toast, setToast] = useState<string | null>(null);
+  const [syncLoading, setSyncLoading] = useState(false);
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -125,6 +129,31 @@ export default function App() {
       setStats(data);
     } catch (err) {
       console.error(err);
+    }
+  };
+
+  const handleSyncPncp = async () => {
+    setSyncLoading(true);
+    try {
+      const res = await fetch('/api/sync/pncp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({})
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast(data.error || 'Falha ao sincronizar o PNCP.');
+        await fetchStats();
+        return;
+      }
+      await Promise.all([fetchStats(), fetchProcurements()]);
+      showToast(`Sincronização concluída: ${data.recordsReceived} registro(s).`);
+    } catch (err) {
+      console.error(err);
+      showToast('Falha de conexão ao iniciar a sincronização.');
+      await fetchStats();
+    } finally {
+      setSyncLoading(false);
     }
   };
 
@@ -186,6 +215,10 @@ export default function App() {
         })
       });
       const data = await res.json();
+      if (!res.ok) {
+        showToast(data.error || 'Dados da simulação inválidos.');
+        return;
+      }
       setViabilityResult(data);
       showToast('Simulação financeira calculada com sucesso.');
     } catch (err) {
@@ -312,17 +345,26 @@ export default function App() {
 
         <div className="flex items-center gap-3 shrink-0">
           <button 
-            onClick={() => { fetchStats(); fetchProcurements(); showToast('Dados sincronizados com o PNCP.'); }}
+            onClick={handleSyncPncp}
+            disabled={syncLoading}
             className="flex items-center gap-2 px-3.5 py-2 text-xs font-semibold text-slate-300 bg-slate-800 hover:bg-slate-700 rounded-lg border border-slate-700 transition-colors"
           >
             <RefreshCw className="w-3.5 h-3.5" />
-            <span>Sincronizar PNCP</span>
+            <span>{syncLoading ? 'Sincronizando...' : 'Sincronizar PNCP'}</span>
           </button>
         </div>
       </header>
 
       {/* Main Content Area */}
       <main className="max-w-7xl mx-auto px-6 py-8">
+        {stats?.demoMode && (
+          <div className="mb-6 flex items-start gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+            <span>
+              <strong>Modo demonstração.</strong> Os registros exibidos são dados fictícios e nunca devem ser tratados como contratações oficiais.
+            </span>
+          </div>
+        )}
         
         {/* TAB 1: DASHBOARD */}
         {activeTab === 'dashboard' && stats && (
@@ -370,9 +412,11 @@ export default function App() {
                   <RefreshCw className="w-5 h-5 text-blue-400" />
                 </div>
                 <div className="mt-4 flex items-baseline gap-2">
-                  <span className="text-lg font-bold font-mono tracking-tight text-white">Agora mesmo</span>
+                  <span className="text-lg font-bold font-mono tracking-tight text-white">
+                    {stats.lastSync ? new Date(stats.lastSync).toLocaleString('pt-BR') : 'Ainda não realizada'}
+                  </span>
                 </div>
-                <p className="mt-1 text-xs text-slate-500">Conexão segura PNCP v1</p>
+                <p className="mt-1 text-xs text-slate-500 capitalize">{stats.syncStatus}</p>
               </div>
             </div>
 
@@ -739,7 +783,20 @@ export default function App() {
                     </div>
                     <div className="p-4 rounded-xl bg-slate-950/60 border border-slate-800 flex items-center justify-between">
                       <span className="text-sm text-slate-300">Lucro Bruto Estimado</span>
-                      <span className="text-base font-mono font-bold text-indigo-400">{formatBRL(viabilityResult.totalProfit)} ({viabilityResult.marginPct}%)</span>
+                      <span className="text-base font-mono font-bold text-indigo-400">{formatBRL(viabilityResult.grossProfit)} ({viabilityResult.grossMarginPct}%)</span>
+                    </div>
+                    <div className="p-4 rounded-xl bg-slate-950/60 border border-slate-800 flex items-center justify-between">
+                      <span className="text-sm text-slate-300">Lucro Líquido Estimado</span>
+                      <span className="text-base font-mono font-bold text-emerald-400">{formatBRL(viabilityResult.netProfit)} ({viabilityResult.netMarginPct}%)</span>
+                    </div>
+                    <div className="p-4 rounded-xl bg-slate-950/60 border border-slate-800 flex items-center justify-between">
+                      <span className="text-sm text-slate-300">Tributos Estimados</span>
+                      <span className="text-base font-mono font-bold text-amber-400">{formatBRL(viabilityResult.totalTaxes)}</span>
+                    </div>
+                    <div className="p-4 rounded-xl bg-slate-950/60 border border-slate-800">
+                      <p className="text-xs text-slate-400">
+                        Margem líquida desejada calculada sobre a receita. Tributos são hipóteses informadas pelo usuário, não garantias fiscais.
+                      </p>
                     </div>
                   </div>
                 ) : (

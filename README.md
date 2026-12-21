@@ -29,7 +29,8 @@ Na branch `main`, o projeto contém:
 - Frontend em React 19, TypeScript, Tailwind CSS 4 e Vite.
 - Backend Node.js/TypeScript com Express.
 - Banco SQLite local usando `better-sqlite3`.
-- Painel e radar que consultam registros locais de demonstração.
+- Painel e radar que distinguem dados oficiais de registros locais de demonstração.
+- Sincronização inicial do PNCP por publicação, com histórico de execuções e retry.
 - Busca local de observações de preços e estatísticas descritivas.
 - Simulador de viabilidade com persistência local.
 - Acompanhamento de oportunidades (CRM) no SQLite.
@@ -37,8 +38,8 @@ Na branch `main`, o projeto contém:
 
 ### Limitações conhecidas
 
-- **PNCP:** não existe integração ao vivo nem rotina de sincronização. O botão de sincronização atualiza consultas locais, não coleta dados oficiais.
-- **Dados:** o banco pode ser preenchido com registros demonstrativos definidos no código. Eles não são dados oficiais do PNCP.
+- **PNCP:** existe uma integração inicial por publicação; backfill, atualização incremental e consulta detalhada ainda precisam de cobertura mais ampla.
+- **Dados:** registros demonstrativos só são criados com `DEMO_MODE=true` e são identificados pela interface.
 - **Autenticação:** ainda não há login, gestão de usuários ou autorização.
 - **Multiempresa:** o campo `organization_id` existente não oferece isolamento seguro entre organizações.
 - **Favoritos:** o estado atual dos favoritos não é persistido.
@@ -117,6 +118,8 @@ bun install --frozen-lockfile
 Para habilitar a rota de análise de texto com Gemini, configure a variável de ambiente `GEMINI_API_KEY` no processo que executará o servidor.
 
 A chave não é necessária para abrir as telas que usam os dados locais de demonstração. Nunca publique chaves ou credenciais no repositório.
+
+Para habilitar apenas uma demonstração local sem produzir dados oficiais, configure `DEMO_MODE=true`. O modo padrão não cria registros fictícios.
 
 ### Desenvolvimento
 

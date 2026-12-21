@@ -9,9 +9,18 @@ import { createServer as createViteServer } from 'vite';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
+import { calculateViability } from './src/financial';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const db = new Database('licita.db');
+const DEMO_MODE = process.env.DEMO_MODE === 'true';
+
+const ensureColumn = (table: string, column: string, definition: string) => {
+  const columns = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  if (!columns.some((item) => item.name === column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
+};
 
 // Initialize Database Tables
 db.exec(`
@@ -85,12 +94,42 @@ db.exec(`
   );
 `);
 
-// Seed initial authentic mock data if empty
+ensureColumn('procurements', 'source_type', "TEXT NOT NULL DEFAULT 'official'");
+ensureColumn('procurements', 'source_url', 'TEXT');
+ensureColumn('procurements', 'collected_at', 'TEXT');
+
+db.exec(`
+  UPDATE procurements
+  SET source_type = 'demo'
+  WHERE source_type IS NULL
+     OR (source_url IS NULL AND pncp_id LIKE '%-1-%');
+
+  CREATE TABLE IF NOT EXISTS sync_executions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    status TEXT NOT NULL,
+    window_start TEXT,
+    window_end TEXT,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    duration_ms INTEGER,
+    pages INTEGER NOT NULL DEFAULT 0,
+    records_received INTEGER NOT NULL DEFAULT 0,
+    records_inserted INTEGER NOT NULL DEFAULT 0,
+    records_updated INTEGER NOT NULL DEFAULT 0,
+    records_ignored INTEGER NOT NULL DEFAULT 0,
+    errors TEXT,
+    checkpoint TEXT
+  );
+`);
+
+// Dados demonstrativos somente em modo explícito.
 const procurementCount = (db.prepare('SELECT COUNT(*) as cnt FROM procurements').get() as { cnt: number }).cnt;
-if (procurementCount === 0) {
+if (DEMO_MODE && procurementCount === 0) {
   const insertProc = db.prepare(`
-    INSERT INTO procurements (pncp_id, agency_name, agency_cnpj, uasg, unit_name, uf, municipality, modality, object_description, estimated_value, status, publication_date, proposal_deadline, raw_payload)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO procurements (pncp_id, agency_name, agency_cnpj, uasg, unit_name, uf, municipality, modality, object_description, estimated_value, status, publication_date, proposal_deadline, raw_payload, source_type)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'demo')
   `);
 
   const insertItem = db.prepare(`
@@ -242,18 +281,56 @@ if (procurementCount === 0) {
 const app = express();
 app.use(express.json());
 
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function fetchPncpPage(url: string, retries = 3): Promise<{ payload: any; status: number }> {
+  for (let attempt = 1; attempt <= retries; attempt++) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 20_000);
+    try {
+      const response = await fetch(url, {
+        headers: { Accept: 'application/json', 'User-Agent': 'Licita-Intelligence/1.0' },
+        signal: controller.signal,
+      });
+      if (response.status === 429 || response.status >= 500) {
+        if (attempt === retries) throw new Error(`PNCP respondeu HTTP ${response.status}.`);
+        await sleep(500 * 2 ** (attempt - 1));
+        continue;
+      }
+      if (!response.ok) {
+        throw new Error(`PNCP respondeu HTTP ${response.status}: ${response.statusText}`);
+      }
+      const payload = await response.json();
+      return { payload, status: response.status };
+    } catch (error: any) {
+      if (attempt === retries) throw new Error(error.name === 'AbortError' ? 'Tempo limite ao consultar o PNCP.' : error.message);
+      await sleep(500 * 2 ** (attempt - 1));
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+  throw new Error('Falha inesperada ao consultar o PNCP.');
+}
+
 // API Endpoints
 
 // 1. Dashboard Stats
 app.get('/api/stats', (req, res) => {
   try {
-    const totalCount = (db.prepare('SELECT COUNT(*) as cnt FROM procurements').get() as { cnt: number }).cnt;
-    const openCount = (db.prepare("SELECT COUNT(*) as cnt FROM procurements WHERE status = 'Em Andamento'").get() as { cnt: number }).cnt;
-    const totalVolume = (db.prepare('SELECT SUM(estimated_value) as sum FROM procurements').get() as { sum: number }).sum || 0;
+    const sourceType = DEMO_MODE ? 'demo' : 'official';
+    const totalCount = (db.prepare('SELECT COUNT(*) as cnt FROM procurements WHERE source_type = ?').get(sourceType) as { cnt: number }).cnt;
+    const openCount = (db.prepare("SELECT COUNT(*) as cnt FROM procurements WHERE source_type = ? AND status = 'Em Andamento'").get(sourceType) as { cnt: number }).cnt;
+    const totalVolume = (db.prepare('SELECT SUM(estimated_value) as sum FROM procurements WHERE source_type = ?').get(sourceType) as { sum: number }).sum || 0;
     
-    const byUf = db.prepare('SELECT uf, COUNT(*) as count, SUM(estimated_value) as volume FROM procurements GROUP BY uf').all();
+    const byUf = db.prepare('SELECT uf, COUNT(*) as count, SUM(estimated_value) as volume FROM procurements WHERE source_type = ? GROUP BY uf').all(sourceType);
     const byCategory = db.prepare('SELECT category, COUNT(*) as count FROM price_observations GROUP BY category').all();
-    const topAgencies = db.prepare('SELECT agency_name, COUNT(*) as count, SUM(estimated_value) as volume FROM procurements GROUP BY agency_name ORDER BY volume DESC LIMIT 5').all();
+    const topAgencies = db.prepare('SELECT agency_name, COUNT(*) as count, SUM(estimated_value) as volume FROM procurements WHERE source_type = ? GROUP BY agency_name ORDER BY volume DESC LIMIT 5').all(sourceType);
+    const latestSync = db.prepare(`
+      SELECT * FROM sync_executions
+      WHERE source = 'pncp'
+      ORDER BY started_at DESC
+      LIMIT 1
+    `).get() as any | undefined;
 
     res.json({
       totalOpportunities: totalCount,
@@ -262,10 +339,173 @@ app.get('/api/stats', (req, res) => {
       byUf,
       byCategory,
       topAgencies,
-      lastSync: new Date().toISOString()
+      lastSync: latestSync?.finished_at || null,
+      syncStatus: latestSync?.status || 'não configurado',
+      dataMode: DEMO_MODE ? 'demo' : 'official',
+      demoMode: DEMO_MODE
     });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/sync/status', (req, res) => {
+  try {
+    const latest = db.prepare(`
+      SELECT * FROM sync_executions
+      WHERE source = 'pncp'
+      ORDER BY started_at DESC
+      LIMIT 1
+    `).get();
+    const history = db.prepare(`
+      SELECT * FROM sync_executions
+      WHERE source = 'pncp'
+      ORDER BY started_at DESC
+      LIMIT 20
+    `).all();
+    res.json({ latest: latest || null, history });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/sync/pncp', async (req, res) => {
+  const startedAt = new Date().toISOString();
+  const windowEnd = String(req.body?.windowEnd || new Date().toISOString().slice(0, 10)).replace(/-/g, '');
+  const defaultStart = new Date();
+  defaultStart.setUTCDate(defaultStart.getUTCDate() - 30);
+  const windowStart = String(req.body?.windowStart || defaultStart.toISOString().slice(0, 10)).replace(/-/g, '');
+
+  const baseUrl = (process.env.PNCP_BASE_URL || 'https://pncp.gov.br/api/consulta').replace(/\/$/, '');
+  const executionInsert = db.prepare(`
+    INSERT INTO sync_executions (source, mode, status, window_start, window_end, started_at)
+    VALUES ('pncp', 'publicacao', 'em execução', ?, ?, ?)
+  `);
+  const execution = executionInsert.run(windowStart, windowEnd, startedAt);
+  const executionId = Number(execution.lastInsertRowid);
+
+  let pages = 0;
+  let received = 0;
+  let inserted = 0;
+  let updated = 0;
+  let ignored = 0;
+  const errors: string[] = [];
+
+  try {
+    const upsert = db.prepare(`
+      INSERT INTO procurements (
+        pncp_id, agency_name, agency_cnpj, uasg, unit_name, uf, municipality,
+        modality, object_description, estimated_value, status, publication_date,
+        proposal_deadline, raw_payload, source_type, source_url, collected_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'official', ?, ?)
+      ON CONFLICT(pncp_id) DO UPDATE SET
+        agency_name = excluded.agency_name,
+        agency_cnpj = excluded.agency_cnpj,
+        uasg = excluded.uasg,
+        unit_name = excluded.unit_name,
+        uf = excluded.uf,
+        municipality = excluded.municipality,
+        modality = excluded.modality,
+        object_description = excluded.object_description,
+        estimated_value = excluded.estimated_value,
+        status = excluded.status,
+        publication_date = excluded.publication_date,
+        proposal_deadline = excluded.proposal_deadline,
+        raw_payload = excluded.raw_payload,
+        source_type = 'official',
+        source_url = excluded.source_url,
+        collected_at = excluded.collected_at
+    `);
+
+    for (let page = 1; page <= 1000; page++) {
+      const url = new URL(`${baseUrl}/v1/contratacoes/publicacao`);
+      url.searchParams.set('dataInicial', windowStart);
+      url.searchParams.set('dataFinal', windowEnd);
+      url.searchParams.set('pagina', String(page));
+      url.searchParams.set('tamanhoPagina', '50');
+      if (req.body?.codigoModalidadeContratacao) {
+        url.searchParams.set('codigoModalidadeContratacao', String(req.body.codigoModalidadeContratacao));
+      }
+
+      const { payload } = await fetchPncpPage(url.toString());
+      pages++;
+      const records = Array.isArray(payload?.data) ? payload.data : Array.isArray(payload) ? payload : [];
+      if (records.length === 0) break;
+      received += records.length;
+
+      const transaction = db.transaction((items: any[]) => {
+        for (const item of items) {
+          const pncpId = item.numeroControlePNCP || item.numeroControlePncp || item.numeroControle || item.id;
+          if (!pncpId) {
+            ignored++;
+            continue;
+          }
+          const existing = db.prepare('SELECT id FROM procurements WHERE pncp_id = ?').get(String(pncpId));
+          const cnpj = String(item.orgaoEntidade?.cnpj || item.cnpjOrgao || item.cnpj || '').replace(/\D/g, '');
+          const sequential = item.numeroSequencialPNCP || item.numeroSequencial || item.sequencialCompra;
+          const year = item.anoCompra || item.ano || String(windowEnd).slice(0, 4);
+          const sourceUrl = cnpj && year && sequential
+            ? `${baseUrl}/v1/orgaos/${cnpj}/compras/${year}/${sequential}`
+            : `${baseUrl}/v1/contratacoes/publicacao`;
+
+          upsert.run(
+            String(pncpId),
+            item.orgaoEntidade?.razaoSocial || item.razaoSocialOrgao || item.orgao || null,
+            cnpj || null,
+            item.unidadeOrgao?.codigoUnidade || item.codigoUnidade || null,
+            item.unidadeOrgao?.nomeUnidade || item.nomeUnidade || null,
+            item.unidadeOrgao?.ufSigla || item.ufUnidade || item.uf || null,
+            item.unidadeOrgao?.municipioNome || item.municipioNome || null,
+            item.modalidadeNome || item.modalidade?.nome || null,
+            item.objetoCompra || item.objeto || item.descricao || null,
+            Number(item.valorTotalEstimado || item.valorEstimado || 0) || 0,
+            item.situacaoCompraNome || item.situacaoNome || item.status || null,
+            item.dataPublicacaoPncp || item.dataPublicacao || null,
+            item.dataAberturaProposta || item.dataEncerramentoProposta || null,
+            JSON.stringify(item),
+            sourceUrl,
+            startedAt,
+          );
+          if (existing) updated++;
+          else inserted++;
+        }
+      });
+      transaction(records);
+
+      const totalPages = Number(payload?.totalPaginas || payload?.totalPages || 0);
+      if (totalPages > 0 && page >= totalPages) break;
+      if (!totalPages && records.length < 50) break;
+    }
+
+    const finishTime = new Date().toISOString();
+    const status = errors.length > 0 ? 'concluído com avisos' : 'concluído';
+    db.prepare(`
+      UPDATE sync_executions
+      SET status = ?, finished_at = ?, duration_ms = ?, pages = ?, records_received = ?,
+          records_inserted = ?, records_updated = ?, records_ignored = ?, errors = ?, checkpoint = ?
+      WHERE id = ?
+    `).run(status, finishTime, Date.now() - Date.parse(startedAt), pages, received, inserted, updated, ignored, errors.length ? JSON.stringify(errors) : null, windowEnd, executionId);
+
+    res.json({
+      status,
+      windowStart,
+      windowEnd,
+      pages,
+      recordsReceived: received,
+      recordsInserted: inserted,
+      recordsUpdated: updated,
+      recordsIgnored: ignored,
+      errors,
+    });
+  } catch (err: any) {
+    const finishTime = new Date().toISOString();
+    db.prepare(`
+      UPDATE sync_executions
+      SET status = 'falhou', finished_at = ?, duration_ms = ?, pages = ?, records_received = ?,
+          records_inserted = ?, records_updated = ?, records_ignored = ?, errors = ?, checkpoint = ?
+      WHERE id = ?
+    `).run(finishTime, Date.now() - Date.parse(startedAt), pages, received, inserted, updated, ignored, JSON.stringify([err.message]), windowEnd, executionId);
+    res.status(502).json({ status: 'falhou', error: err.message });
   }
 });
 
@@ -273,8 +513,9 @@ app.get('/api/stats', (req, res) => {
 app.get('/api/procurements', (req, res) => {
   try {
     const { q, uf, modality, status, min_value, max_value } = req.query;
-    let query = 'SELECT * FROM procurements WHERE 1=1';
-    const params: any[] = [];
+    const sourceType = DEMO_MODE ? 'demo' : 'official';
+    let query = 'SELECT * FROM procurements WHERE source_type = ?';
+    const params: any[] = [sourceType];
 
     if (q) {
       query += ' AND (object_description LIKE ? OR agency_name LIKE ?)';
@@ -314,7 +555,8 @@ app.get('/api/procurements', (req, res) => {
 app.get('/api/procurements/:id', (req, res) => {
   try {
     const { id } = req.params;
-    const procurement = db.prepare('SELECT * FROM procurements WHERE id = ?').get(id);
+    const sourceType = DEMO_MODE ? 'demo' : 'official';
+    const procurement = db.prepare('SELECT * FROM procurements WHERE id = ? AND source_type = ?').get(id, sourceType);
     if (!procurement) {
       return res.status(404).json({ error: 'Oportunidade não encontrada' });
     }
@@ -384,23 +626,15 @@ app.get('/api/products/search', (req, res) => {
 app.post('/api/viability', (req, res) => {
   try {
     const { organization_id, product_name, acquisition_cost, quantity, freight, taxes_pct, operational_costs, desired_margin_pct } = req.body;
-    
-    const qty = Number(quantity) || 1;
-    const cost = Number(acquisition_cost) || 0;
-    const fr = Number(freight) || 0;
-    const tax = Number(taxes_pct) || 0;
-    const ops = Number(operational_costs) || 0;
-    const margin = Number(desired_margin_pct) || 15;
-
-    const totalAcquisition = (cost * qty) + fr + ops;
-    const taxMultiplier = 1 - (tax / 100);
-    const marginMultiplier = 1 - (margin / 100);
-
-    // Sale price calculation ensuring net margin after taxes and costs
-    const denominator = taxMultiplier * marginMultiplier;
-    const totalSalePrice = denominator > 0 ? totalAcquisition / denominator : totalAcquisition * 1.3;
-    const unitSalePrice = totalSalePrice / qty;
-    const totalProfit = totalSalePrice - totalAcquisition;
+    const result = calculateViability({
+      productName: product_name,
+      acquisitionCost: Number(acquisition_cost),
+      quantity: Number(quantity),
+      freight: Number(freight),
+      operationalCosts: Number(operational_costs),
+      taxesPct: Number(taxes_pct),
+      desiredMarginPct: Number(desired_margin_pct),
+    });
 
     const insert = db.prepare(`
       INSERT INTO viability_analyses (organization_id, product_name, acquisition_cost, quantity, freight, taxes_pct, operational_costs, desired_margin_pct, calculated_total_cost, calculated_sale_price, calculated_profit, created_at)
@@ -409,29 +643,38 @@ app.post('/api/viability', (req, res) => {
 
     const info = insert.run(
       organization_id || 'org-default',
-      product_name || 'Produto Licitado',
-      cost,
-      qty,
-      fr,
-      tax,
-      ops,
-      margin,
-      totalAcquisition,
-      totalSalePrice,
-      totalProfit
+      result.productName,
+      Number(acquisition_cost),
+      Number(quantity),
+      Number(freight),
+      Number(taxes_pct),
+      Number(operational_costs),
+      Number(desired_margin_pct),
+      result.totalCost,
+      result.totalSalePrice,
+      result.netProfit
     );
 
     res.json({
       id: info.lastInsertRowid,
-      totalAcquisition: Number(totalAcquisition.toFixed(2)),
-      unitAcquisition: Number((totalAcquisition / qty).toFixed(2)),
-      totalSalePrice: Number(totalSalePrice.toFixed(2)),
-      unitSalePrice: Number(unitSalePrice.toFixed(2)),
-      totalProfit: Number(totalProfit.toFixed(2)),
-      marginPct: margin
+      ...result,
+      totalAcquisition: Number(result.totalAcquisition.toFixed(2)),
+      unitAcquisition: Number(result.unitAcquisition.toFixed(2)),
+      totalFreight: Number(result.totalFreight.toFixed(2)),
+      totalOperationalCosts: Number(result.totalOperationalCosts.toFixed(2)),
+      totalTaxes: Number(result.totalTaxes.toFixed(2)),
+      totalCost: Number(result.totalCost.toFixed(2)),
+      totalSalePrice: Number(result.totalSalePrice.toFixed(2)),
+      unitSalePrice: Number(result.unitSalePrice.toFixed(2)),
+      grossProfit: Number(result.grossProfit.toFixed(2)),
+      netProfit: Number(result.netProfit.toFixed(2)),
+      grossMarginPct: Number(result.grossMarginPct.toFixed(2)),
+      netMarginPct: Number(result.netMarginPct.toFixed(2)),
+      minimumSalePrice: Number(result.minimumSalePrice.toFixed(2)),
+      marginPct: Number(result.netMarginPct.toFixed(2)),
     });
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    res.status(400).json({ error: err.message });
   }
 });
 
