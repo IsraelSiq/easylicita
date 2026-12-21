@@ -1,32 +1,30 @@
 # LICITA INTELLIGENCE
 
-Plataforma Nacional de Inteligência de Compras Públicas e Licitações no Brasil.
+Protótipo de inteligência comercial para compras públicas e licitações no Brasil.
 
-## Visão Geral
+## O que está implementado em `main`
 
-O **Licita Intelligence** transforma dados públicos dispersos (especialmente do PNCP - Portal Nacional de Contratações Públicas) em inteligência comercial acionável. A plataforma auxilia empresas a identificar oportunidades, analisar o histórico de preços de produtos, simular custos e margens de lucro, monitorar órgãos públicos e gerenciar o pipeline comercial de licitações.
+O painel, o radar e as consultas de preços usam dados de demonstração gravados em um SQLite local. **Não há consulta ao vivo ao PNCP, autenticação ou isolamento entre organizações.**
 
-## Principais Módulos
+- **Painel e radar:** indicadores e filtros sobre contratações locais; detalhes com órgão, datas, valores e itens. Favoritos ficam na memória da interface e não são salvos no banco.
+- **Produtos e preços:** busca por produto ou categoria e cálculo de mínimo, máximo, média, mediana e desvio padrão sobre as observações locais.
+- **Viabilidade comercial:** estima custo, preço e lucro conforme as entradas de aquisição, quantidade, frete, tributos, custos operacionais e margem desejada. O resultado é salvo no SQLite.
+- **CRM:** acompanhamento de oportunidades com status, notas e responsável, persistidos no SQLite.
+- **Licita AI:** a rota de análise envia texto ao Gemini; pela interface atual, o texto enviado é a descrição da contratação. Não há busca ou leitura de anexos oficiais.
 
-1. **Dashboard Executivo**: Indicadores macroeconômicos de compras, volume financeiro, distribuição geográfica, categorias e principais órgãos compradores.
-2. **Radar de Oportunidades**: Pesquisa avançada de licitações em andamento com filtros multicritério, salvamento de buscas e favoritos.
-3. **Detalhes da Contratação**: Visualização profunda de editais, itens, quantidades, valores estimados e anexos oficiais.
-4. **Inteligência de Produtos e Preços**: Histórico estatístico de preços praticados pelo governo (mínimo, máximo, média, mediana, desvio padrão) com normalização de itens.
-5. **Análise de Viabilidade Comercial**: Simulador financeiro completo calculando custos, frete, impostos, margens e ponto de equilíbrio.
-6. **Gestão de Oportunidades**: Pipeline interno de acompanhamento de editais (Nova, Em Análise, Aprovada, Participada, Vencida, Perdida).
-7. **Inteligência de Fornecedores**: Análise de concorrentes e fornecedores vencedores no setor público.
-8. **Assistente IA (Licita AI)**: Análise inteligente de editais e extração de exigências via Gemini.
+## O que está planejado
 
-## Configuração e Execução
+Integração com o PNCP e rastreabilidade até fontes oficiais, normalização de produtos, buscas salvas, favoritos persistentes, inteligência de fornecedores e uso multiempresa com autenticação e autorização. Veja o [roteiro](docs/ROADMAP.md).
 
-1. Certifique-se de ter Node.js 18+ instalado.
-2. Instale as dependências:
-   ```bash
-   npm install
-   ```
-3. Configure as variáveis de ambiente em `.env` (baseado em `.env.example`), incluindo `GEMINI_API_KEY`.
-4. Inicie o servidor de desenvolvimento:
-   ```bash
-   npm run dev
-   ```
-5. Acesse `http://localhost:3000`.
+## Execução local
+
+1. Tenha Bun (para instalar a partir de `bun.lock`) e Node.js 22.12 ou superior, conforme as dependências travadas.
+2. Instale as dependências com `bun install --frozen-lockfile`.
+3. Se for usar a análise com Gemini, forneça `GEMINI_API_KEY` no ambiente do processo. A chave não é necessária para as telas que usam dados locais.
+4. Execute `bun run dev` e acesse <http://localhost:3000> (ou a porta definida em `PORT`).
+
+## Documentação
+
+- [Arquitetura e rotas](docs/ARCHITECTURE.md) · [Banco de dados](docs/DATABASE.md) · [PNCP](docs/PNCP_INTEGRATION.md)
+- [Escopo do produto](docs/PRODUCT_SPEC.md) · [Regras de negócio](docs/BUSINESS_RULES.md) · [Roteiro](docs/ROADMAP.md)
+- [Execução e implantação](docs/DEPLOYMENT.md) · [Segurança](docs/SECURITY.md) · [Plano de testes](docs/TEST_PLAN.md) · [Histórico](docs/CHANGELOG.md)
