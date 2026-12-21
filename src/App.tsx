@@ -109,6 +109,13 @@ export default function App() {
   // Toast notification
   const [toast, setToast] = useState<string | null>(null);
   const [syncLoading, setSyncLoading] = useState(false);
+  const [authState, setAuthState] = useState<{ user: any; organization: any } | null>(null);
+  const [authOpen, setAuthOpen] = useState(false);
+  const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
+  const [authEmail, setAuthEmail] = useState('');
+  const [authPassword, setAuthPassword] = useState('');
+  const [authName, setAuthName] = useState('');
+  const [authOrganization, setAuthOrganization] = useState('');
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -119,8 +126,57 @@ export default function App() {
     fetchStats();
     fetchProcurements();
     fetchPrices();
-    fetchCrm();
+    fetchAuth();
   }, []);
+
+  const fetchAuth = async () => {
+    try {
+      const res = await fetch('/api/auth/me');
+      if (!res.ok) {
+        setAuthState(null);
+        setCrmList([]);
+        return;
+      }
+      setAuthState(await res.json());
+      await fetchCrm();
+    } catch {
+      setAuthState(null);
+    }
+  };
+
+  const handleAuthSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      const endpoint = authMode === 'login' ? '/api/auth/login' : '/api/auth/register';
+      const body = authMode === 'login'
+        ? { email: authEmail, password: authPassword }
+        : { email: authEmail, password: authPassword, name: authName, organizationName: authOrganization };
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast(data.error || 'Não foi possível autenticar.');
+        return;
+      }
+      setAuthState(data);
+      setAuthOpen(false);
+      setAuthPassword('');
+      await Promise.all([fetchCrm(), fetchStats(), fetchProcurements()]);
+      showToast(authMode === 'login' ? 'Sessão iniciada.' : 'Organização criada.');
+    } catch {
+      showToast('Erro de conexão ao autenticar.');
+    }
+  };
+
+  const handleLogout = async () => {
+    await fetch('/api/auth/logout', { method: 'POST' });
+    setAuthState(null);
+    setCrmList([]);
+    showToast('Sessão encerrada.');
+  };
 
   const fetchStats = async () => {
     try {
@@ -186,6 +242,10 @@ export default function App() {
   const fetchCrm = async () => {
     try {
       const res = await fetch('/api/tracking');
+      if (!res.ok) {
+        setCrmList([]);
+        return;
+      }
       const data = await res.json();
       setCrmList(data);
     } catch (err) {
@@ -352,8 +412,48 @@ export default function App() {
             <RefreshCw className="w-3.5 h-3.5" />
             <span>{syncLoading ? 'Sincronizando...' : 'Sincronizar PNCP'}</span>
           </button>
+          {authState ? (
+            <button
+              onClick={handleLogout}
+              className="px-3.5 py-2 text-xs font-semibold text-slate-300 bg-slate-950 hover:bg-slate-800 rounded-lg border border-slate-700"
+            >
+              {authState.organization.name}
+            </button>
+          ) : (
+            <button
+              onClick={() => setAuthOpen(true)}
+              className="px-3.5 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-lg"
+            >
+              Entrar
+            </button>
+          )}
         </div>
       </header>
+
+      {authOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4">
+          <form onSubmit={handleAuthSubmit} className="w-full max-w-md rounded-2xl border border-slate-700 bg-slate-900 p-6 shadow-2xl">
+            <div className="mb-5 flex items-center justify-between">
+              <h2 className="text-lg font-semibold text-white">{authMode === 'login' ? 'Entrar' : 'Criar conta'}</h2>
+              <button type="button" onClick={() => setAuthOpen(false)} className="text-slate-400 hover:text-white">Fechar</button>
+            </div>
+            {authMode === 'register' && (
+              <div className="mb-3 grid grid-cols-1 gap-3">
+                <input value={authName} onChange={e => setAuthName(e.target.value)} placeholder="Seu nome" className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white" />
+                <input value={authOrganization} onChange={e => setAuthOrganization(e.target.value)} placeholder="Nome da organização" className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white" />
+              </div>
+            )}
+            <input type="email" value={authEmail} onChange={e => setAuthEmail(e.target.value)} placeholder="E-mail" className="mb-3 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white" />
+            <input type="password" value={authPassword} onChange={e => setAuthPassword(e.target.value)} placeholder="Senha (mínimo 8 caracteres)" className="mb-4 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white" />
+            <button type="submit" className="w-full rounded-lg bg-blue-600 py-2 text-sm font-semibold text-white hover:bg-blue-500">
+              {authMode === 'login' ? 'Entrar' : 'Criar organização'}
+            </button>
+            <button type="button" onClick={() => setAuthMode(authMode === 'login' ? 'register' : 'login')} className="mt-3 w-full text-center text-xs text-slate-400 hover:text-white">
+              {authMode === 'login' ? 'Criar uma conta' : 'Já tenho uma conta'}
+            </button>
+          </form>
+        </div>
+      )}
 
       {/* Main Content Area */}
       <main className="max-w-7xl mx-auto px-6 py-8">

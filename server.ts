@@ -9,7 +9,9 @@ import { createServer as createViteServer } from 'vite';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
+import { createHash, randomUUID } from 'node:crypto';
 import { calculateViability } from './src/financial';
+import { createSessionToken, hashPassword, verifyPassword } from './src/auth';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const db = new Database('licita.db');
@@ -91,6 +93,42 @@ db.exec(`
     assigned_to TEXT,
     updated_at TEXT,
     UNIQUE(organization_id, procurement_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS organizations (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    email TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    password_salt TEXT NOT NULL,
+    password_digest TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS organization_memberships (
+    organization_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    role TEXT NOT NULL CHECK(role IN ('owner', 'admin', 'member')),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (organization_id, user_id),
+    FOREIGN KEY (organization_id) REFERENCES organizations(id),
+    FOREIGN KEY (user_id) REFERENCES users(id)
+  );
+
+  CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    organization_id TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id),
+    FOREIGN KEY (organization_id) REFERENCES organizations(id)
   );
 `);
 
@@ -281,6 +319,168 @@ if (DEMO_MODE && procurementCount === 0) {
 const app = express();
 app.use(express.json());
 
+const cookieName = 'licita_session';
+
+function readCookie(req: express.Request, name: string): string | undefined {
+  const header = req.headers.cookie;
+  if (!header) return undefined;
+  for (const part of header.split(';')) {
+    const [key, ...valueParts] = part.trim().split('=');
+    if (key === name) return decodeURIComponent(valueParts.join('='));
+  }
+  return undefined;
+}
+
+function setSessionCookie(res: express.Response, token: string, maxAgeDays = 7) {
+  const secure = process.env.NODE_ENV === 'production';
+  res.append('Set-Cookie', `${cookieName}=${encodeURIComponent(token)}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${maxAgeDays * 24 * 60 * 60}${secure ? '; Secure' : ''}`);
+}
+
+function clearSessionCookie(res: express.Response) {
+  res.append('Set-Cookie', `${cookieName}=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0`);
+}
+
+function getAuthenticatedContext(req: express.Request): { userId: string; organizationId: string; role: string } | null {
+  const token = readCookie(req, cookieName);
+  if (!token) return null;
+  const tokenHash = createHash('sha256').update(token).digest('hex');
+  const session = db.prepare(`
+    SELECT s.user_id, s.organization_id, s.expires_at, m.role
+    FROM sessions s
+    JOIN organization_memberships m
+      ON m.organization_id = s.organization_id AND m.user_id = s.user_id
+    WHERE s.token_hash = ?
+  `).get(tokenHash) as { user_id: string; organization_id: string; expires_at: string; role: string } | undefined;
+  if (!session || new Date(session.expires_at).getTime() <= Date.now()) {
+    if (session) db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash);
+    return null;
+  }
+  return { userId: session.user_id, organizationId: session.organization_id, role: session.role };
+}
+
+function requireAuth(req: express.Request, res: express.Response, next: express.NextFunction) {
+  const context = getAuthenticatedContext(req);
+  if (!context) return res.status(401).json({ error: 'Autenticação necessária.' });
+  (req as express.Request & { auth: typeof context }).auth = context;
+  next();
+}
+
+function requireRole(...roles: string[]) {
+  return (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    const context = (req as express.Request & { auth?: { role: string } }).auth;
+    if (!context || !roles.includes(context.role)) {
+      return res.status(403).json({ error: 'Permissão insuficiente.' });
+    }
+    next();
+  };
+}
+
+app.post('/api/auth/register', (req, res) => {
+  try {
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const name = String(req.body?.name || '').trim();
+    const organizationName = String(req.body?.organizationName || '').trim();
+    const password = String(req.body?.password || '');
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({ error: 'Informe um e-mail válido.' });
+    }
+    if (!name) return res.status(400).json({ error: 'Informe seu nome.' });
+    if (!organizationName) return res.status(400).json({ error: 'Informe o nome da organização.' });
+    if (password.length < 8) return res.status(400).json({ error: 'Senha deve ter pelo menos 8 caracteres.' });
+    if (db.prepare('SELECT id FROM users WHERE email = ?').get(email)) {
+      return res.status(409).json({ error: 'Já existe uma conta com este e-mail.' });
+    }
+
+    const userId = randomUUID();
+    const organizationId = randomUUID();
+    const passwordHash = hashPassword(password);
+    const now = new Date().toISOString();
+    const createAccount = db.transaction(() => {
+      db.prepare('INSERT INTO organizations (id, name, created_at) VALUES (?, ?, ?)').run(organizationId, organizationName, now);
+      db.prepare(`
+        INSERT INTO users (id, email, name, password_salt, password_digest, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `).run(userId, email, name, passwordHash.salt, passwordHash.digest, now);
+      db.prepare(`
+        INSERT INTO organization_memberships (organization_id, user_id, role, created_at)
+        VALUES (?, ?, 'owner', ?)
+      `).run(organizationId, userId, now);
+    });
+    createAccount();
+
+    const token = createSessionToken();
+    const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+    db.prepare(`
+      INSERT INTO sessions (id, user_id, organization_id, token_hash, expires_at, created_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(randomUUID(), userId, organizationId, createHash('sha256').update(token).digest('hex'), expiresAt, now);
+    setSessionCookie(res, token);
+    res.status(201).json({
+      user: { id: userId, email, name, role: 'owner' },
+      organization: { id: organizationId, name: organizationName },
+    });
+  } catch (err: any) {
+    console.error('Registration error:', err);
+    res.status(500).json({ error: 'Erro ao criar conta.' });
+  }
+});
+
+app.post('/api/auth/login', (req, res) => {
+  try {
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const password = String(req.body?.password || '');
+    const user = db.prepare(`
+      SELECT id, email, name, password_salt, password_digest
+      FROM users
+      WHERE email = ?
+    `).get(email) as { id: string; email: string; name: string; password_salt: string; password_digest: string } | undefined;
+    if (!user || !verifyPassword(password, { salt: user.password_salt, digest: user.password_digest })) {
+      return res.status(401).json({ error: 'E-mail ou senha inválidos.' });
+    }
+    const membership = db.prepare(`
+      SELECT organization_id, role
+      FROM organization_memberships
+      WHERE user_id = ?
+      ORDER BY created_at ASC
+      LIMIT 1
+    `).get(user.id) as { organization_id: string; role: string } | undefined;
+    if (!membership) return res.status(403).json({ error: 'Usuário sem organização ativa.' });
+    const organization = db.prepare('SELECT id, name FROM organizations WHERE id = ?').get(membership.organization_id) as { id: string; name: string };
+
+    const token = createSessionToken();
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000).toISOString();
+    db.prepare(`
+      INSERT INTO sessions (id, user_id, organization_id, token_hash, expires_at, created_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(randomUUID(), user.id, organization.id, createHash('sha256').update(token).digest('hex'), expiresAt, now.toISOString());
+    setSessionCookie(res, token);
+    res.json({
+      user: { id: user.id, email: user.email, name: user.name, role: membership.role },
+      organization,
+    });
+  } catch (err: any) {
+    console.error('Login error:', err);
+    res.status(500).json({ error: 'Erro ao autenticar.' });
+  }
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  const token = readCookie(req, cookieName);
+  if (token) {
+    db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(createHash('sha256').update(token).digest('hex'));
+  }
+  clearSessionCookie(res);
+  res.json({ success: true });
+});
+
+app.get('/api/auth/me', requireAuth, (req, res) => {
+  const context = (req as express.Request & { auth: { userId: string; organizationId: string; role: string } }).auth;
+  const user = db.prepare('SELECT id, email, name FROM users WHERE id = ?').get(context.userId) as { id: string; email: string; name: string };
+  const organization = db.prepare('SELECT id, name FROM organizations WHERE id = ?').get(context.organizationId) as { id: string; name: string };
+  res.json({ user: { ...user, role: context.role }, organization });
+});
+
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function fetchPncpPage(url: string, retries = 3): Promise<{ payload: any; status: number }> {
@@ -345,11 +545,12 @@ app.get('/api/stats', (req, res) => {
       demoMode: DEMO_MODE
     });
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    console.error('Stats error:', err);
+    res.status(500).json({ error: 'Não foi possível carregar estatísticas.' });
   }
 });
 
-app.get('/api/sync/status', (req, res) => {
+app.get('/api/sync/status', requireAuth, (req, res) => {
   try {
     const latest = db.prepare(`
       SELECT * FROM sync_executions
@@ -365,11 +566,12 @@ app.get('/api/sync/status', (req, res) => {
     `).all();
     res.json({ latest: latest || null, history });
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    console.error('Procurement list error:', err);
+    res.status(500).json({ error: 'Não foi possível listar oportunidades.' });
   }
 });
 
-app.post('/api/sync/pncp', async (req, res) => {
+app.post('/api/sync/pncp', requireAuth, requireRole('owner', 'admin'), async (req, res) => {
   const startedAt = new Date().toISOString();
   const windowEnd = String(req.body?.windowEnd || new Date().toISOString().slice(0, 10)).replace(/-/g, '');
   const defaultStart = new Date();
@@ -498,14 +700,15 @@ app.post('/api/sync/pncp', async (req, res) => {
       errors,
     });
   } catch (err: any) {
+    console.error('PNCP sync error:', err);
     const finishTime = new Date().toISOString();
     db.prepare(`
       UPDATE sync_executions
       SET status = 'falhou', finished_at = ?, duration_ms = ?, pages = ?, records_received = ?,
           records_inserted = ?, records_updated = ?, records_ignored = ?, errors = ?, checkpoint = ?
       WHERE id = ?
-    `).run(finishTime, Date.now() - Date.parse(startedAt), pages, received, inserted, updated, ignored, JSON.stringify([err.message]), windowEnd, executionId);
-    res.status(502).json({ status: 'falhou', error: err.message });
+    `).run(finishTime, Date.now() - Date.parse(startedAt), pages, received, inserted, updated, ignored, JSON.stringify(['Falha na sincronização com a fonte PNCP.']), windowEnd, executionId);
+    res.status(502).json({ status: 'falhou', error: 'Falha na sincronização com o PNCP.' });
   }
 });
 
@@ -547,7 +750,8 @@ app.get('/api/procurements', (req, res) => {
     const procurements = db.prepare(query).all(...params);
     res.json(procurements);
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    console.error('Procurement detail error:', err);
+    res.status(500).json({ error: 'Não foi possível carregar a oportunidade.' });
   }
 });
 
@@ -561,7 +765,10 @@ app.get('/api/procurements/:id', (req, res) => {
       return res.status(404).json({ error: 'Oportunidade não encontrada' });
     }
     const items = db.prepare('SELECT * FROM procurement_items WHERE procurement_id = ?').all(id);
-    const tracking = db.prepare('SELECT * FROM opportunity_tracking WHERE procurement_id = ?').get(id);
+    const context = getAuthenticatedContext(req);
+    const tracking = context
+      ? db.prepare('SELECT * FROM opportunity_tracking WHERE procurement_id = ? AND organization_id = ?').get(id, context.organizationId)
+      : null;
 
     res.json({
       ...(procurement as any),
@@ -569,7 +776,8 @@ app.get('/api/procurements/:id', (req, res) => {
       tracking: tracking || { internal_status: 'Nova', notes: '', assigned_to: '' }
     });
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    console.error('Procurement detail error:', err);
+    res.status(500).json({ error: 'Não foi possível carregar a oportunidade.' });
   }
 });
 
@@ -618,14 +826,16 @@ app.get('/api/products/search', (req, res) => {
       observations
     });
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    console.error('Price search error:', err);
+    res.status(500).json({ error: 'Não foi possível consultar os preços.' });
   }
 });
 
 // 5. Viability Simulation & Calculations
-app.post('/api/viability', (req, res) => {
+app.post('/api/viability', requireAuth, (req, res) => {
   try {
-    const { organization_id, product_name, acquisition_cost, quantity, freight, taxes_pct, operational_costs, desired_margin_pct } = req.body;
+    const context = (req as express.Request & { auth: { organizationId: string } }).auth;
+    const { product_name, acquisition_cost, quantity, freight, taxes_pct, operational_costs, desired_margin_pct } = req.body;
     const result = calculateViability({
       productName: product_name,
       acquisitionCost: Number(acquisition_cost),
@@ -642,7 +852,7 @@ app.post('/api/viability', (req, res) => {
     `);
 
     const info = insert.run(
-      organization_id || 'org-default',
+      context.organizationId,
       result.productName,
       Number(acquisition_cost),
       Number(quantity),
@@ -674,37 +884,44 @@ app.post('/api/viability', (req, res) => {
       marginPct: Number(result.netMarginPct.toFixed(2)),
     });
   } catch (err: any) {
-    res.status(400).json({ error: err.message });
+    console.error('Viability error:', err);
+    res.status(400).json({ error: 'Dados da simulação inválidos ou erro ao salvar a análise.' });
   }
 });
 
-app.get('/api/viability', (req, res) => {
+app.get('/api/viability', requireAuth, (req, res) => {
   try {
-    const list = db.prepare('SELECT * FROM viability_analyses ORDER BY id DESC').all();
+    const context = (req as express.Request & { auth: { organizationId: string } }).auth;
+    const list = db.prepare('SELECT * FROM viability_analyses WHERE organization_id = ? ORDER BY id DESC').all(context.organizationId);
     res.json(list);
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    console.error('Viability list error:', err);
+    res.status(500).json({ error: 'Não foi possível listar as simulações.' });
   }
 });
 
 // 6. CRM Opportunity Tracking
-app.get('/api/tracking', (req, res) => {
+app.get('/api/tracking', requireAuth, (req, res) => {
   try {
+    const context = (req as express.Request & { auth: { organizationId: string } }).auth;
     const list = db.prepare(`
       SELECT t.*, p.object_description, p.agency_name, p.estimated_value, p.uf, p.proposal_deadline, p.pncp_id 
       FROM opportunity_tracking t
       JOIN procurements p ON t.procurement_id = p.id
+      WHERE t.organization_id = ?
       ORDER BY t.updated_at DESC
-    `).all();
+    `).all(context.organizationId);
     res.json(list);
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    console.error('Tracking list error:', err);
+    res.status(500).json({ error: 'Não foi possível listar o acompanhamento.' });
   }
 });
 
-app.post('/api/tracking', (req, res) => {
+app.post('/api/tracking', requireAuth, (req, res) => {
   try {
-    const { organization_id, procurement_id, internal_status, notes, assigned_to } = req.body;
+    const context = (req as express.Request & { auth: { organizationId: string } }).auth;
+    const { procurement_id, internal_status, notes, assigned_to } = req.body;
     
     const stmt = db.prepare(`
       INSERT INTO opportunity_tracking (organization_id, procurement_id, internal_status, notes, assigned_to, updated_at)
@@ -713,15 +930,16 @@ app.post('/api/tracking', (req, res) => {
       DO UPDATE SET internal_status = excluded.internal_status, notes = excluded.notes, assigned_to = excluded.assigned_to, updated_at = datetime('now')
     `);
 
-    stmt.run(organization_id || 'org-default', procurement_id, internal_status || 'Nova', notes || '', assigned_to || 'Equipe Comercial');
+    stmt.run(context.organizationId, procurement_id, internal_status || 'Nova', notes || '', assigned_to || 'Equipe Comercial');
     res.json({ success: true });
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    console.error('Tracking update error:', err);
+    res.status(500).json({ error: 'Não foi possível atualizar o acompanhamento.' });
   }
 });
 
 // 7. AI Edital Analyzer using Gemini API (@google/genai)
-app.post('/api/ai/analyze-edital', async (req, res) => {
+app.post('/api/ai/analyze-edital', requireAuth, requireRole('owner', 'admin'), async (req, res) => {
   try {
     const { editalText, objectDescription } = req.body;
     
@@ -775,7 +993,7 @@ app.post('/api/ai/analyze-edital', async (req, res) => {
     res.json(analysis);
   } catch (err: any) {
     console.error('Gemini API Error:', err);
-    res.status(500).json({ error: err.message || 'Erro ao processar análise com Inteligência Artificial.' });
+    res.status(500).json({ error: 'Erro ao processar análise com Inteligência Artificial.' });
   }
 });
 
