@@ -1,0 +1,6 @@
+{
+  "name": "Licita Intelligence",
+  "description": "Plataforma Nacional de Inteligência de Compras Públicas e Licitações",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
