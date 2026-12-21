@@ -40,8 +40,8 @@ Na branch `main`, o projeto contém:
 
 - **PNCP:** existe uma integração inicial por publicação; backfill, atualização incremental e consulta detalhada ainda precisam de cobertura mais ampla.
 - **Dados:** registros demonstrativos só são criados com `DEMO_MODE=true` e são identificados pela interface.
-- **Autenticação:** ainda não há login, gestão de usuários ou autorização.
-- **Multiempresa:** o campo `organization_id` existente não oferece isolamento seguro entre organizações.
+- **Autenticação:** existe cadastro, login e sessão HTTP-only; convites e gestão avançada ainda não existem.
+- **Multiempresa:** simulações e acompanhamento são isolados pela organização da sessão; gestão completa de membros ainda está pendente.
 - **Favoritos:** o estado atual dos favoritos não é persistido.
 - **Documentos:** a análise com Gemini recebe texto; não implementa ainda download, leitura ou extração de anexos oficiais.
 - **Financeiro:** as fórmulas do simulador precisam de revisão e testes antes de serem usadas em decisões reais.
