@@ -9,6 +9,9 @@ O backend possui um adaptador inicial da API de consulta do PNCP.
 - Identificadores oficiais, URL de origem e payload bruto são persistidos.
 - Cada execução é registrada em `sync_executions` com início, fim, páginas e contagens.
 - `GET /api/sync/status` retorna a execução mais recente e o histórico.
+- O adaptador usa retry com backoff em 429/5xx e timeout de 20 segundos.
+- A resposta aceita `data`, `content` ou uma lista no nível raiz; `data` que não seja lista é tratado como schema drift.
+- O checkpoint da execução registra a página concluída e permite retomar com `resume: true`.
 - Nenhuma amostra é criada automaticamente em produção.
 
 Dados fictícios existem apenas quando `DEMO_MODE=true`. Nesse modo, a interface identifica explicitamente que os registros são demonstrativos.
