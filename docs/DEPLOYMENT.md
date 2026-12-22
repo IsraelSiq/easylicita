@@ -8,7 +8,8 @@ Use Bun para instalar as dependências com o único lockfile do repositório (`b
 | --- | --- |
 | `bun install --frozen-lockfile` | Instala as dependências sem alterar o lockfile. |
 | `bun run dev` | Executa `tsx server.ts`. |
-| `bun run lint` | Executa `tsc --noEmit` (verificação de tipos, não uma suíte de testes). |
+| `bun run lint` | Executa `tsc --noEmit` (verificação de tipos). |
+| `bun run test` | Executa `tsx --test tests/*.test.ts` (testes unitários de autenticação, viabilidade financeira e adaptador PNCP). |
 | `bun run build` | Executa `vite build` e depois empacota `server.ts` com esbuild em `server.js`. |
 | `NODE_ENV=production bun run start` | Executa `node server.js`; com `NODE_ENV=production`, o Express serve `dist/` em vez de inicializar o Vite como middleware. |
 | `bun run clean` | Remove `dist/` e `server.js`. |
@@ -16,6 +17,8 @@ Use Bun para instalar as dependências com o único lockfile do repositório (`b
 ## Ambiente
 
 - `PORT`: porta do servidor, `3000` por padrão.
+- `DEMO_MODE`: quando definida como `true`, habilita a carga inicial de registros demonstrativos (`source_type = 'demo'`) se `procurements` estiver vazia; omitida ou `false` mantém o modo padrão `official` sem registros fictícios.
+- `PNCP_BASE_URL`: URL base da API de consulta do PNCP (`https://pncp.gov.br/api/consulta` por padrão).
 - `GEMINI_API_KEY`: lida no servidor e necessária só para a análise via Gemini. Injete a chave no ambiente do processo; não versione valores reais.
 - `DISABLE_HMR=true`: o Vite desativa HMR e o monitoramento de arquivos na configuração de desenvolvimento.
 - `APP_URL`: aparece em `.env.example`, mas a aplicação não a lê.

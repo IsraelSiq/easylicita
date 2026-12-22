@@ -4,7 +4,7 @@
 
 O Licita Intelligence é uma plataforma em desenvolvimento para transformar dados públicos de contratações em informação útil para decisões comerciais. A proposta vai além de localizar editais: queremos ajudar empresas a responder **se vale a pena participar, quanto podem ofertar, quais são os custos envolvidos e onde estão os riscos**.
 
-> **Estado atual:** a versão da branch `main` é um protótipo funcional com dados locais de demonstração. A integração ao vivo com o PNCP, autenticação e isolamento multiempresa ainda não foram implementados. Não use os registros demonstrativos como oportunidades reais nem como referência comercial.
+> **Estado atual:** a branch `main` já conta com integração inicial à API de consulta do PNCP, autenticação por sessão HTTP-only com isolamento básico por organização, separação entre dados oficiais e demonstração (`DEMO_MODE=true`) e testes unitários iniciais, mas ainda opera como protótipo sobre SQLite local (`licita.db`). Não use registros criados em `DEMO_MODE=true` como oportunidades reais nem como referência comercial.
 
 ## Visão do produto
 
@@ -29,12 +29,14 @@ Na branch `main`, o projeto contém:
 - Frontend em React 19, TypeScript, Tailwind CSS 4 e Vite.
 - Backend Node.js/TypeScript com Express.
 - Banco SQLite local usando `better-sqlite3`.
-- Painel e radar que distinguem dados oficiais de registros locais de demonstração.
-- Sincronização inicial do PNCP por publicação, com histórico de execuções e retry.
+- Autenticação por e-mail/senha (`scrypt`), sessões opacas em cookie HTTP-only (`licita_session`), papéis (`owner`, `admin`, `member`) e isolamento por organização nas simulações e no CRM.
+- Painel e radar que distinguem dados oficiais de registros locais de demonstração (`DEMO_MODE=true`).
+- Sincronização inicial do PNCP por publicação (`POST /api/sync/pncp`, `GET /api/sync/status`), com paginação, timeout, retry com backoff exponencial, checkpoint/retomada e histórico em `sync_executions`.
 - Busca local de observações de preços e estatísticas descritivas.
-- Simulador de viabilidade com persistência local.
-- Acompanhamento de oportunidades (CRM) no SQLite.
-- Rota de análise de texto com Gemini, dependente de `GEMINI_API_KEY`.
+- Simulador de viabilidade (`src/financial.ts`) com tributos e margem líquida sobre a receita, lucro bruto/líquido separados, preço mínimo e persistência local por organização.
+- Acompanhamento de oportunidades (CRM) no SQLite, isolado por organização.
+- Rota de análise de texto com Gemini (`POST /api/ai/analyze-edital`), restrita a `owner`/`admin` e dependente de `GEMINI_API_KEY`.
+- Testes unitários iniciais (`bun run test`) para autenticação, viabilidade financeira e adaptador PNCP (`tests/{auth,financial,pncp}.test.ts`).
 
 ### Limitações conhecidas
 
@@ -44,7 +46,7 @@ Na branch `main`, o projeto contém:
 - **Multiempresa:** simulações e acompanhamento são isolados pela organização da sessão; gestão completa de membros ainda está pendente.
 - **Favoritos:** o estado atual dos favoritos não é persistido.
 - **Documentos:** a análise com Gemini recebe texto; não implementa ainda download, leitura ou extração de anexos oficiais.
-- **Financeiro:** as fórmulas do simulador precisam de revisão e testes antes de serem usadas em decisões reais.
+- **Financeiro:** o simulador (`src/financial.ts`) já calcula tributos e margem líquida sobre a receita com testes unitários iniciais (`tests/financial.test.ts`), mas os tributos são hipóteses informadas pelo usuário; não há perfis tributários nem garantia de viabilidade fiscal.
 - **Banco:** PostgreSQL, migrations versionadas e infraestrutura de produção ainda não estão implementados.
 
 Consulte a documentação técnica para o retrato detalhado da implementação atual.
@@ -133,10 +135,11 @@ Acesse [http://localhost:3000](http://localhost:3000), ou a porta definida pela 
 
 ```bash
 bun run lint
+bun run test
 bun run build
 ```
 
-Esses comandos verificam tipos e geram o build conforme os scripts atuais. A existência dos comandos não significa que todos os testes funcionais ou de integração já estejam implementados.
+`bun run lint` verifica tipos (`tsc --noEmit`), `bun run test` executa os testes unitários em `tests/*.test.ts` (`tsx --test tests/*.test.ts`) e `bun run build` gera o build da aplicação. Testes de integração (API/SQLite) e E2E ainda não estão implementados.
 
 ## Roteiro de desenvolvimento
 
